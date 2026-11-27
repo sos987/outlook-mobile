@@ -1,0 +1,601 @@
+name: Build Outlook Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Source Code
+      uses: actions/checkout@v4
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 20
+
+    - name: Install Dependencies
+      run: npm install
+
+    - name: Generate Native Android Project Fresh
+      run: |
+        rm -rf android
+        # capacitor.config.json from the repo is used as it is (app id, start URL, allowed hosts)
+        test -f capacitor.config.json || npx cap init "Outlook Desktop" "com.custom.outlookdesktop" --web-dir=www
+        npx cap add android
+        npx cap sync android
+
+    - name: Install App Icon
+      run: |
+        # icons/res holds pre-rendered launcher icons (all densities + adaptive icon) committed to the repo
+        test -d icons/res || { echo "icons/res folder is missing"; exit 1; }
+        RES=android/app/src/main/res
+        # remove template launcher icons in other formats so they cannot clash with ours
+        find "$RES" -name 'ic_launcher*.webp' -delete
+        cp -r icons/res/. "$RES"/
+        echo "Installed icons:"; find "$RES" -name 'ic_launcher*' -o -name 'outlook_icon*' | sort
+
+    - name: Add androidx.webkit and Page Script
+      run: |
+        # JS that runs at document start in every frame (mobile layout CSS, service worker workaround, client hints fallback)
+        mkdir -p android/app/src/main/assets
+        cat << 'JSEOF' > android/app/src/main/assets/page-hooks.js
+        (function () {
+          'use strict';
+          if (window.__outlookHooks) return;
+          window.__outlookHooks = true;
+          var NATIVE_UACH = __NATIVE_UACH__; // replaced by MainActivity before injection
+
+          // Outlook's service worker can fail on reload in WebView (first load works, later loads end in net::ERR_FAILED).
+          // Hide service workers from the page and unregister existing ones so the page loads from the network.
+          // Set to false to turn this off again.
+          var DISABLE_SERVICE_WORKER = true;
+          if (DISABLE_SERVICE_WORKER) {
+            try {
+              if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+                navigator.serviceWorker.getRegistrations().then(function (rs) {
+                  rs.forEach(function (r) { r.unregister(); });
+                }).catch(function () {});
+              }
+              delete Navigator.prototype.serviceWorker;
+            } catch (e) {}
+          }
+
+          // ---- Mobile-friendly layout tweaks (CSS) -------------------------------------------------------------------
+          // Outlook is the desktop site here, so these rules make it behave better on a phone-sized screen. Only rules that are
+          // low-risk are on by default; add your own rules to CUSTOM_CSS below. Set COMPACT_UI to false to turn all of it off.
+          // (Known stable element ids in Outlook on the web: #LeftRail = app bar on the left, #MainModule = mail / calendar area,
+          //  #MailList = message list, #innerRibbonContainer = ribbon.)
+          var COMPACT_UI = true;
+          var CUSTOM_CSS = [
+            '/* Outlook sets a minimum page width, which forces sideways scrolling on a phone */',
+            'html, body { min-width: 0 !important; }',
+            '/* keep the browser from re-scaling text on its own */',
+            'html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }',
+            '/* no grey flash when tapping */',
+            '* { -webkit-tap-highlight-color: transparent; }',
+            '/* right-hand ad panel on outlook.live.com (does nothing on work accounts) */',
+            'div.GssDD { display: none !important; }'
+            // , '#LeftRail { width: 40px !important; }'   // example of an extra rule
+          ].join('\n');
+
+          if (COMPACT_UI && window === window.top) {
+            var styleId = 'outlook-mobile-css';
+            var addStyle = function () {
+              var root = document.documentElement;
+              if (!root || document.getElementById(styleId)) return;
+              var st = document.createElement('style');
+              st.id = styleId;
+              st.textContent = CUSTOM_CSS;
+              root.appendChild(st);
+            };
+            addStyle();
+            // the page is a single-page app: put the style back if something removes it, and add it once the page exists
+            try {
+              new MutationObserver(addStyle).observe(document, { childList: true, subtree: true });
+            } catch (e) {}
+            document.addEventListener('DOMContentLoaded', addStyle);
+          }
+
+          // Client hints: when the native WebView API could not set them (NATIVE_UACH false), fake them for page scripts.
+          // Otherwise the native metadata already makes headers and navigator.userAgentData agree with the desktop user-agent.
+          if (!NATIVE_UACH) try {
+            var uaMatch = /Chrome\/(\d+)/.exec(navigator.userAgent);
+            var major = uaMatch ? uaMatch[1] : '157'; // follow the real WebView version, never hardcode
+            var brands = [{ brand: 'Chromium', version: major }, { brand: 'Google Chrome', version: major }, { brand: 'Not A(Brand)', version: '99' }];
+            var full = [{ brand: 'Chromium', version: major + '.0.0.0' }, { brand: 'Google Chrome', version: major + '.0.0.0' }, { brand: 'Not A(Brand)', version: '99.0.0.0' }];
+            var uad = {
+              brands: brands, mobile: false, platform: 'Linux',
+              getHighEntropyValues: function () {
+                return Promise.resolve({ brands: brands, mobile: false, platform: 'Linux', platformVersion: '6.5.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: major + '.0.0.0', fullVersionList: full, wow64: false });
+              },
+              toJSON: function () { return { brands: brands, mobile: false, platform: 'Linux' }; }
+            };
+            Object.defineProperty(Navigator.prototype, 'userAgentData', { get: function () { return uad; }, configurable: true });
+          } catch (e) {}
+        })();
+        JSEOF
+
+        # androidx.webkit: desktop client hints + document-start script
+        GRADLE=android/app/build.gradle
+        sed -i '0,/^dependencies {/s//dependencies {\n    implementation "androidx.webkit:webkit:1.12.1"/' "$GRADLE"
+        grep -n "androidx.webkit" "$GRADLE" || { echo "Could not add androidx.webkit dependency"; exit 1; }
+
+    - name: Inject Custom MainActivity Java Code
+      run: |
+        DIR=android/app/src/main/java/com/custom/outlookdesktop
+        mkdir -p "$DIR"
+        cat << 'EOF' > "$DIR/MainActivity.java"
+        package com.custom.outlookdesktop;
+
+        import android.content.Intent;
+        import android.graphics.Bitmap;
+        import android.net.Uri;
+        import android.os.Build;
+        import android.os.Bundle;
+        import android.os.Message;
+        import android.view.View;
+        import android.view.WindowManager;
+        import android.webkit.CookieManager;
+        import android.webkit.ValueCallback;
+        import android.webkit.WebBackForwardList;
+        import android.webkit.WebResourceError;
+        import android.webkit.WebResourceRequest;
+        import android.webkit.WebSettings;
+        import android.webkit.WebView;
+        import android.webkit.WebViewClient;
+        import android.widget.Toast;
+        import androidx.activity.OnBackPressedCallback;
+        import androidx.webkit.UserAgentMetadata;
+        import androidx.webkit.WebSettingsCompat;
+        import androidx.webkit.WebViewCompat;
+        import androidx.webkit.WebViewFeature;
+        import com.getcapacitor.BridgeActivity;
+        import com.getcapacitor.BridgeWebChromeClient;
+        import com.getcapacitor.BridgeWebViewClient;
+        import java.io.ByteArrayOutputStream;
+        import java.io.InputStream;
+        import java.util.ArrayList;
+        import java.util.Collections;
+        import java.util.List;
+        import java.util.regex.Matcher;
+        import java.util.regex.Pattern;
+
+        public class MainActivity extends BridgeActivity {
+            private static final String START_URL = "https://outlook.cloud.microsoft/mail/";
+
+            // Text size inside Outlook in percent. 100 = leave it alone (follows the phone's font size setting).
+            // Try 110 - 130 if the text feels small, or 90 for more content on screen.
+            private static final int TEXT_ZOOM_PERCENT = 100;
+
+            // ---- Android Back button ---------------------------------------------------------------------------------
+            // 1. close the top-most dialog/panel (sends Escape), 2. go back inside Outlook, 3. minimise the app (keeps the session).
+            private static final boolean CLOSE_DIALOGS_WITH_ESCAPE = true;
+
+            // If the same element is still there on the next press we let Back do something else (no trap).
+            private static final String CLOSE_TOP_LAYER_JS =
+                "(function(){" +
+                "  var els=[].slice.call(document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]'))" +
+                "    .filter(function(e){return e.offsetParent!==null||getComputedStyle(e).position==='fixed';});" +
+                "  var el=els[els.length-1];" +
+                "  if(!el){window.__lastBackEl=null;return false;}" +
+                "  if(window.__lastBackEl===el){window.__lastBackEl=null;return false;}" +
+                "  window.__lastBackEl=el;" +
+                "  var t=document.activeElement||document.body;" +
+                "  ['keydown','keyup'].forEach(function(type){" +
+                "    t.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));" +
+                "  });" +
+                "  return true;" +
+                "})()";
+
+            private static boolean isOutlookHost(String host) {
+                if (host == null) return false;
+                String h = host.toLowerCase();
+                String[] names = {"outlook.office.com", "outlook.office365.com", "outlook.cloud.microsoft", "outlook.live.com"};
+                for (String n : names) {
+                    if (h.equals(n) || h.endsWith("." + n)) return true;
+                }
+                return false;
+            }
+
+            private boolean canGoBackWithinOutlook(WebView wv) {
+                WebBackForwardList list = wv.copyBackForwardList();
+                int idx = list.getCurrentIndex();
+                if (idx <= 0) return false;
+                String prev = list.getItemAtIndex(idx - 1).getUrl();
+                return prev != null && isOutlookHost(Uri.parse(prev).getHost());
+            }
+
+            private void goBackOrMinimise(WebView wv) {
+                if (canGoBackWithinOutlook(wv)) {
+                    wv.goBack();
+                } else {
+                    moveTaskToBack(true);
+                }
+            }
+
+            private void handleBack() {
+                final WebView wv = bridge.getWebView();
+                if (!CLOSE_DIALOGS_WITH_ESCAPE) {
+                    goBackOrMinimise(wv);
+                    return;
+                }
+                wv.evaluateJavascript(CLOSE_TOP_LAYER_JS, new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String closedSomething) {
+                        if ("true".equals(closedSomething)) return;
+                        goBackOrMinimise(wv);
+                    }
+                });
+            }
+
+            // ---- Session: keep the sign-in across app restarts -------------------------------------------------------
+            // Android WebView drops *session* cookies (no expiry) when the app process ends, unlike Chrome which restores them.
+            // Microsoft sign-in cookies are often session cookies, so we re-save them with an expiry when the app stops.
+            private static final int COOKIE_LIFETIME_SECONDS = 30 * 24 * 3600;
+            private static final String[] COOKIE_HOSTS = {
+                "login.microsoftonline.com", "login.microsoft.com", "login.live.com",
+                "outlook.office.com", "outlook.office365.com", "outlook.cloud.microsoft", "outlook.live.com",
+                "www.office.com", "m365.cloud.microsoft"
+            };
+
+            private void persistSessionCookies() {
+                try {
+                    CookieManager cm = CookieManager.getInstance();
+                    for (String host : COOKIE_HOSTS) {
+                        String url = "https://" + host + "/";
+                        String all = cm.getCookie(url);
+                        if (all == null || all.isEmpty()) continue;
+                        boolean httpOnly = host.startsWith("login."); // sign-in cookies are HttpOnly, keep that
+                        for (String pair : all.split(";")) {
+                            pair = pair.trim();
+                            if (pair.indexOf('=') <= 0) continue;
+                            cm.setCookie(url, pair + "; Max-Age=" + COOKIE_LIFETIME_SECONDS
+                                + "; Path=/; Secure; SameSite=None" + (httpOnly ? "; HttpOnly" : ""));
+                        }
+                    }
+                    cm.flush();
+                } catch (Throwable ignored) {
+                    // cookie persistence is best-effort
+                }
+            }
+
+            // ---- Links ------------------------------------------------------------------------------------------------
+            private static boolean isInAppHost(String host) {
+                if (host == null) return false;
+                if (isOutlookHost(host)) return true;
+                String h = host.toLowerCase();
+                String[] names = {"login.microsoftonline.com", "login.microsoft.com", "login.live.com"};
+                for (String n : names) {
+                    if (h.equals(n)) return true;
+                }
+                return false;
+            }
+
+            private static boolean isSafeLink(String url) {
+                try {
+                    String host = Uri.parse(url).getHost();
+                    return host != null && host.toLowerCase().endsWith("safelinks.protection.outlook.com");
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+
+            private static String unwrapSafeLink(String url) {
+                try {
+                    if (isSafeLink(url)) {
+                        String real = Uri.parse(url).getQueryParameter("url");
+                        if (real != null && !real.isEmpty()) return real;
+                    }
+                } catch (Exception ignored) {
+                    // use the link as it is
+                }
+                return url;
+            }
+
+            private void openExternally(String url) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (Exception e) {
+                    Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show();
+                }
+            }
+
+            // Outlook pages stay in the app, everything else (links in mails) opens in the browser / the matching app.
+            private void routeLink(WebView main, String url) {
+                String target = unwrapSafeLink(url);
+                Uri uri = Uri.parse(target);
+                String scheme = uri.getScheme();
+                boolean web = "https".equals(scheme) || "http".equals(scheme);
+                if (web && isInAppHost(uri.getHost())) {
+                    main.loadUrl(target);
+                } else {
+                    openExternally(target);
+                }
+            }
+
+            // IMPORTANT: BridgeWebChromeClient registers ActivityResult launchers in its constructor, which Android only
+            // allows before the activity is STARTED. So this must run inside onCreate, not in a delayed post().
+            private void installChromeClient() {
+                try {
+                    bridge.getWebView().setWebChromeClient(new BridgeWebChromeClient(bridge) {
+                        @Override
+                        public boolean onCreateWindow(final WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                            // Links that open a new window (target=_blank, window.open): route them instead of dropping them
+                            final WebView popup = new WebView(view.getContext());
+                            popup.setWebViewClient(new WebViewClient() {
+                                private boolean handled = false;
+
+                                private void handle(String url) {
+                                    if (handled || url == null || url.equals("about:blank")) return;
+                                    handled = true;
+                                    routeLink(view, url);
+                                    view.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            popup.destroy();
+                                        }
+                                    });
+                                }
+
+                                @Override
+                                public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+                                    handle(request.getUrl().toString());
+                                    return true;
+                                }
+
+                                @Override
+                                public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                                    handle(url);
+                                }
+                            });
+                            WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                            transport.setWebView(popup);
+                            resultMsg.sendToTarget();
+                            return true;
+                        }
+                    });
+                } catch (Throwable ignored) {
+                    // fall back to Capacitor's default WebChromeClient
+                }
+            }
+
+            private static String esc(String s) {
+                if (s == null) return "";
+                return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            }
+
+            private void showErrorPage(final WebView view, String detail) {
+                final String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                    + "<body style='font-family:sans-serif;padding:24px'><h2>Could not load Outlook</h2>"
+                    + "<p style='word-break:break-all'>" + esc(detail) + "</p>"
+                    + "<p><a style='font-size:20px' href='" + START_URL + "'>Retry</a></p></body></html>";
+                view.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+                    }
+                });
+            }
+
+            private void installNavigationClient() {
+                try {
+                    bridge.getWebView().setWebViewClient(new BridgeWebViewClient(bridge) {
+                        @Override
+                        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                            boolean redirect = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && request.isRedirect();
+                            // Links in mails are often wrapped in Safe Links: open the real target
+                            if (request.isForMainFrame() && !redirect && isSafeLink(request.getUrl().toString())) {
+                                routeLink(view, request.getUrl().toString());
+                                return true;
+                            }
+                            // Never abort a server redirect of the main page (sign-in chains)
+                            if (request.isForMainFrame() && redirect) return false;
+                            return super.shouldOverrideUrlLoading(view, request);
+                        }
+
+                        @Override
+                        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request.isForMainFrame()) {
+                                showErrorPage(view, "Code " + error.getErrorCode() + ": " + error.getDescription());
+                                return;
+                            }
+                            super.onReceivedError(view, request, error);
+                        }
+                    });
+                } catch (Throwable ignored) {
+                    // fall back to Capacitor's default WebViewClient
+                }
+            }
+
+            // ---- Desktop identity ---------------------------------------------------------------------------------------
+            // The desktop user-agent must carry the SAME Chrome major version as the WebView that is actually installed.
+            // WebView auto-updates every couple of weeks, so a hardcoded version goes stale and servers can reject the mismatch.
+            private String chromeMajor() {
+                try {
+                    Matcher m = Pattern.compile("Chrome/(\\d+)").matcher(WebSettings.getDefaultUserAgent(this));
+                    if (m.find()) return m.group(1);
+                } catch (Throwable ignored) {
+                    // keep fallback
+                }
+                return "157";
+            }
+
+            private String buildDesktopUserAgent() {
+                return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chromeMajor() + ".0.0.0 Safari/537.36";
+            }
+
+            private boolean nativeHintsApplied = false;
+
+            // The Sec-CH-UA* request headers (and navigator.userAgentData) otherwise still say "Android WebView / mobile / Android",
+            // which contradicts the desktop user-agent. Start from the WebView's REAL metadata (real version numbers, brand order
+            // and GREASE brand) and only change what a desktop Chrome says differently.
+            private boolean applyDesktopClientHints(WebView wv) {
+                try {
+                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return false;
+                    UserAgentMetadata cur = WebSettingsCompat.getUserAgentMetadata(wv.getSettings());
+                    List<UserAgentMetadata.BrandVersion> brands = new ArrayList<>();
+                    for (UserAgentMetadata.BrandVersion b : cur.getBrandVersionList()) {
+                        String name = "Android WebView".equals(b.getBrand()) ? "Google Chrome" : b.getBrand();
+                        brands.add(new UserAgentMetadata.BrandVersion.Builder()
+                            .setBrand(name)
+                            .setMajorVersion(b.getMajorVersion())
+                            .setFullVersion(b.getFullVersion())
+                            .build());
+                    }
+                    UserAgentMetadata metadata = new UserAgentMetadata.Builder()
+                        .setBrandVersionList(brands)
+                        .setFullVersion(cur.getFullVersion())
+                        .setPlatform("Linux")
+                        .setPlatformVersion("6.5.0")
+                        .setArchitecture("x86")
+                        .setBitness(64)
+                        .setModel("")
+                        .setMobile(false)
+                        .setWow64(false)
+                        .build();
+                    WebSettingsCompat.setUserAgentMetadata(wv.getSettings(), metadata);
+                    return true;
+                } catch (Throwable ignored) {
+                    return false; // the page script will fake navigator.userAgentData instead
+                }
+            }
+
+            // Must run before installPageHooks() (which needs to know whether the native hints are in place).
+            private void setDesktopIdentity() {
+                try {
+                    WebView wv = bridge.getWebView();
+                    wv.getSettings().setUserAgentString(buildDesktopUserAgent());
+                    nativeHintsApplied = applyDesktopClientHints(wv);
+                } catch (Throwable ignored) {
+                    // keep whatever identity is set
+                }
+            }
+
+            private String readAsset(String name) {
+                try (InputStream in = getAssets().open(name); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    return out.toString("UTF-8");
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+
+            // Injects assets/page-hooks.js at the very start of every page/frame load (before Outlook's own scripts run).
+            private void installPageHooks() {
+                try {
+                    String js = readAsset("page-hooks.js");
+                    if (js == null) return;
+                    js = js.replace("__NATIVE_UACH__", String.valueOf(nativeHintsApplied));
+                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return;
+                    WebViewCompat.addDocumentStartJavaScript(bridge.getWebView(), js, Collections.singleton("*"));
+                } catch (Throwable ignored) {
+                    // without it the service worker workaround is simply off
+                }
+            }
+
+            // The first request may already have gone out with the previous identity: restart it with the new one.
+            private void restartStartPage() {
+                try {
+                    WebView wv = bridge.getWebView();
+                    wv.stopLoading();
+                    wv.loadUrl(START_URL);
+                } catch (Throwable ignored) {
+                    // nothing to do
+                }
+            }
+
+            private void setupWebView() {
+                WebView wv = bridge.getWebView();
+                WebSettings settings = wv.getSettings();
+                settings.setJavaScriptEnabled(true);
+                settings.setDomStorageEnabled(true);
+                settings.setDatabaseEnabled(true);
+                settings.setSupportMultipleWindows(true); // links that open a new window are routed by onCreateWindow
+                if (TEXT_ZOOM_PERCENT != 100) settings.setTextZoom(TEXT_ZOOM_PERCENT);
+
+                // Use the system autofill framework (Google / Samsung / Bitwarden...) for login fields
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
+                }
+                wv.setFocusable(true);
+                wv.setFocusableInTouchMode(true);
+
+                CookieManager cookieManager = CookieManager.getInstance();
+                cookieManager.setAcceptCookie(true);
+                cookieManager.setAcceptThirdPartyCookies(wv, true);
+            }
+
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+                super.onCreate(savedInstanceState);
+
+                // Android Back: close dialogs / go back in Outlook instead of closing the app
+                getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                    @Override
+                    public void handleOnBackPressed() {
+                        handleBack();
+                    }
+                });
+
+                // Keep the focused field visible above the keyboard (helps password autofill)
+                getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+
+                setupWebView();
+                installChromeClient();
+                installNavigationClient();
+                setDesktopIdentity();
+                installPageHooks();
+                restartStartPage();
+            }
+
+            @Override
+            public void onPause() {
+                super.onPause();
+                CookieManager.getInstance().flush();
+            }
+
+            @Override
+            public void onStop() {
+                super.onStop();
+                persistSessionCookies();
+            }
+        }
+        EOF
+
+    - name: Set up Java Environment
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'zulu'
+        java-version: '21'
+
+    - name: Build Release APK
+      run: |
+        cd android
+        chmod +x gradlew
+        ./gradlew assembleRelease
+
+    - name: Sign APK Natively using Android SDK Tools
+      env:
+        KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      run: |
+        echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
+        ZIPALIGN_PATH=$(find $ANDROID_HOME/build-tools/ -name zipalign | sort -V | tail -n 1)
+        APKSIGNER_PATH=$(find $ANDROID_HOME/build-tools/ -name apksigner | sort -V | tail -n 1)
+        $ZIPALIGN_PATH -v 4 android/app/build/outputs/apk/release/app-release-unsigned.apk outlook-aligned.apk
+        $APKSIGNER_PATH sign --ks release.jks --ks-pass pass:"$KEYSTORE_PASSWORD" --key-pass pass:"$KEYSTORE_PASSWORD" --ks-key-alias "$KEY_ALIAS" --out outlook-desktop-release.apk outlook-aligned.apk
+        rm release.jks
+
+    - name: Upload Signed Release APK Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: outlook-desktop-release-signed-apk
+        path: outlook-desktop-release.apk

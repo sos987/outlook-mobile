@@ -1,0 +1,32 @@
+{
+  "appId": "com.custom.outlookdesktop",
+  "appName": "Outlook Desktop",
+  "webDir": "www",
+  "server": {
+    "url": "https://outlook.office.com/mail/",
+    "allowNavigation": [
+      "outlook.office.com",
+      "outlook.office365.com",
+      "outlook.cloud.microsoft",
+      "outlook.live.com",
+      "login.microsoftonline.com",
+      "login.microsoft.com",
+      "login.live.com",
+      "*.cloud.microsoft",
+      "*.office.com",
+      "*.office365.com",
+      "*.microsoftonline.com",
+      "*.microsoft.com",
+      "*.live.com",
+      "*.msauth.net",
+      "*.msftauth.net",
+      "*.microsoftonline-p.com",
+      "*.mcas.ms",
+      "*.cas.ms",
+      "*.admin-mcas.ms"
+    ]
+  },
+  "android": {
+    "backgroundColor": "#ffffff"
+  }
+}

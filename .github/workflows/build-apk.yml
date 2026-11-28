@@ -148,6 +148,7 @@ jobs:
               }
             };
             var btnId = 'outlook-wide-toggle';
+            var setCss = function (node, css) { if (node.getAttribute('style') !== css) node.setAttribute('style', css); };
             var railId = 'outlook-rail-toggle';
             var setRail = function (open) {
               var rail = document.getElementById('LeftRail');
@@ -174,10 +175,10 @@ jobs:
                 root.appendChild(r);
               }
               var lower = WIDE_TOGGLE ? Math.round(size * 1.5) : 0;
-              r.style.cssText = 'position:fixed;left:' + Math.round(size * 0.2) + 'px;bottom:' + (Math.round(size * 0.3) + lower) + 'px;' +
+              setCss(r, 'position:fixed;left:' + Math.round(size * 0.2) + 'px;bottom:' + (Math.round(size * 0.3) + lower) + 'px;' +
                 'width:' + size + 'px;height:' + size + 'px;line-height:' + size + 'px;font-size:' + Math.round(size * 0.5) + 'px;' +
                 'text-align:center;border-radius:50%;background:rgba(0,103,184,0.85);color:#fff;z-index:2147483647;' +
-                'opacity:0.75;user-select:none;-webkit-user-select:none;touch-action:manipulation;';
+                'opacity:0.75;user-select:none;-webkit-user-select:none;touch-action:manipulation;');
             };
             if (HIDE_LEFT_RAIL) {
               // tapping anywhere else (or on an item in the rail) closes the rail again
@@ -214,15 +215,23 @@ jobs:
               // keep the button the same physical size in both modes
               var sw = (window.screen && window.screen.width) || 411;
               var size = Math.round(40 * (wide ? WIDE_WIDTH / sw : 1));
-              b.textContent = wide ? '⤢' : '⤡';
-              b.style.cssText = 'position:fixed;left:' + Math.round(size * 0.2) + 'px;bottom:' + Math.round(size * 0.3) + 'px;' +
+              var glyph = wide ? '⤢' : '⤡';
+              if (b.textContent !== glyph) b.textContent = glyph;
+              setCss(b, 'position:fixed;left:' + Math.round(size * 0.2) + 'px;bottom:' + Math.round(size * 0.3) + 'px;' +
                 'width:' + size + 'px;height:' + size + 'px;line-height:' + size + 'px;font-size:' + Math.round(size * 0.55) + 'px;' +
                 'text-align:center;border-radius:50%;background:rgba(0,103,184,0.85);color:#fff;z-index:2147483647;' +
-                'opacity:0.75;user-select:none;-webkit-user-select:none;touch-action:manipulation;';
+                'opacity:0.75;user-select:none;-webkit-user-select:none;touch-action:manipulation;');
             };
             var refresh = function () { applyViewport(); drawButton(); };
+            // run at most every 150 ms and never directly inside the observer, so our own DOM changes cannot make a tight loop
+            var pendingRefresh = false;
+            var scheduleRefresh = function () {
+              if (pendingRefresh) return;
+              pendingRefresh = true;
+              setTimeout(function () { pendingRefresh = false; try { refresh(); } catch (e) {} }, 150);
+            };
             refresh();
-            new MutationObserver(refresh).observe(document, { childList: true, subtree: true });
+            new MutationObserver(scheduleRefresh).observe(document, { childList: true, subtree: true });
             document.addEventListener('DOMContentLoaded', refresh);
           } catch (e) {}
 
@@ -291,7 +300,7 @@ jobs:
         import java.util.regex.Pattern;
 
         public class MainActivity extends BridgeActivity {
-            private static final String START_URL = "https://outlook.office.com/mail/";
+            private static final String START_URL = "https://outlook.cloud.microsoft/mail/";
 
             // Text size inside Outlook in percent. 100 = leave it alone (follows the phone's font size setting).
             // Try 110 - 130 if the text feels small, or 90 for more content on screen.

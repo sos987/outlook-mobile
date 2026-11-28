@@ -71,6 +71,8 @@ jobs:
           // (Known stable element ids in Outlook on the web: #LeftRail = app bar on the left, #MainModule = mail / calendar area,
           //  #MailList = message list, #innerRibbonContainer = ribbon.)
           var COMPACT_UI = true;
+          var HIDE_LEFT_RAIL = true;     // hide the app bar (Mail / Calendar / People...) on the left; a round button re-opens it
+          var BIG_ACTION_BUTTONS = true; // enlarge the small Reply / Reply all / Forward buttons (matched by their English labels)
           var CUSTOM_CSS = [
             '/* Outlook sets a minimum page width, which forces sideways scrolling on a phone */',
             'html, body { min-width: 0 !important; }',
@@ -79,9 +81,20 @@ jobs:
             '/* no grey flash when tapping */',
             '* { -webkit-tap-highlight-color: transparent; }',
             '/* right-hand ad panel on outlook.live.com (does nothing on work accounts) */',
-            'div.GssDD { display: none !important; }'
-            // , '#LeftRail { width: 40px !important; }'   // example of an extra rule
-          ].join('\n');
+            'div.GssDD { display: none !important; }',
+            '/* let a finger pan sideways and pinch inside wide content (mail tables, attachment previews) */',
+            '* { touch-action: pan-x pan-y pinch-zoom !important; }'
+            // , '#MailList { font-size: 15px !important; }'   // example of an extra rule
+          ].concat(HIDE_LEFT_RAIL ? [
+            '/* app bar on the left: hidden, and shown on top of the content when the round button is tapped */',
+            'html:not(.olk-rail-open) #LeftRail { display: none !important; }',
+            'html.olk-rail-open #LeftRail { display: flex !important; position: fixed !important; left: 0 !important; top: 48px !important; bottom: 0 !important; z-index: 2147483000 !important; box-shadow: 4px 0 12px rgba(0,0,0,0.5); }'
+          ] : []).concat(BIG_ACTION_BUTTONS ? [
+            '/* larger touch targets for the small action icons (icon is scaled up, so the tap area grows with it) */',
+            'button[aria-label="Reply"], button[aria-label="Reply all"], button[aria-label="Forward"],',
+            'button[title="Reply"], button[title="Reply all"], button[title="Forward"] {',
+            '  transform: scale(1.7); transform-origin: center; margin: 0 12px !important; }'
+          ] : []).join('\n');
 
           if (COMPACT_UI && window === window.top) {
             var styleId = 'outlook-mobile-css';
@@ -100,6 +113,118 @@ jobs:
             } catch (e) {}
             document.addEventListener('DOMContentLoaded', addStyle);
           }
+
+          // ---- Wide view toggle + pinch zoom ---------------------------------------------------------------------------
+          // Some content (tables in mails, the PowerPoint / PDF attachment viewer, overlays) is laid out for a desktop-width
+          // window and gets cut off on a phone. A small round button (bottom left, over the empty part of the app bar) switches
+          // the page between a phone-width layout and a WIDE_WIDTH layout that is scaled down to fit the screen. Pinch zoom
+          // works in both modes. Set WIDE_TOGGLE to false to keep the plain phone-width layout and no button.
+          var WIDE_TOGGLE = true;
+          var WIDE_WIDTH = 720;       // layout width in CSS pixels used by the wide mode (bigger = smaller text, more fits)
+          if ((WIDE_TOGGLE || HIDE_LEFT_RAIL) && window === window.top) try {
+            var VP_KEY = 'outlook-wide-mode';
+            var wide = false;
+            try { wide = localStorage.getItem(VP_KEY) === '1'; } catch (e) {}
+            var vpContent = function () {
+              return wide
+                ? 'width=' + WIDE_WIDTH + ', minimum-scale=0.3, maximum-scale=5, user-scalable=yes'
+                : 'width=device-width, initial-scale=1, minimum-scale=0.5, maximum-scale=5, user-scalable=yes';
+            };
+            var applyViewport = function () {
+              if (!WIDE_TOGGLE) return;
+              var parent = document.head || document.documentElement;
+              if (!parent) return;
+              var metas = document.querySelectorAll('meta[name="viewport"]');
+              var want = vpContent();
+              if (!metas.length) {
+                var m = document.createElement('meta');
+                m.name = 'viewport';
+                m.content = want;
+                parent.appendChild(m);
+              } else {
+                for (var i = 0; i < metas.length; i++) {
+                  if (metas[i].getAttribute('content') !== want) metas[i].setAttribute('content', want);
+                }
+              }
+            };
+            var btnId = 'outlook-wide-toggle';
+            var railId = 'outlook-rail-toggle';
+            var setRail = function (open) {
+              var rail = document.getElementById('LeftRail');
+              document.documentElement.classList.toggle('olk-rail-open', open);
+              if (open && rail) {
+                // the rail may have a transparent background: borrow the page background so it stays readable on top of the list
+                var bg = getComputedStyle(rail).backgroundColor;
+                if (!bg || bg === 'transparent' || /rgba\(.*,\s*0\)$/.test(bg)) rail.style.backgroundColor = getComputedStyle(document.body).backgroundColor;
+              }
+            };
+            var drawRailButton = function (root, size) {
+              var r = document.getElementById(railId);
+              if (!r) {
+                r = document.createElement('div');
+                r.id = railId;
+                r.textContent = '\u25A6';
+                r.addEventListener('click', function (ev) {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  setRail(!document.documentElement.classList.contains('olk-rail-open'));
+                }, true);
+                root.appendChild(r);
+              } else if (r.parentNode !== root) {
+                root.appendChild(r);
+              }
+              var lower = WIDE_TOGGLE ? Math.round(size * 1.5) : 0;
+              r.style.cssText = 'position:fixed;left:' + Math.round(size * 0.2) + 'px;bottom:' + (Math.round(size * 0.3) + lower) + 'px;' +
+                'width:' + size + 'px;height:' + size + 'px;line-height:' + size + 'px;font-size:' + Math.round(size * 0.5) + 'px;' +
+                'text-align:center;border-radius:50%;background:rgba(0,103,184,0.85);color:#fff;z-index:2147483647;' +
+                'opacity:0.75;user-select:none;-webkit-user-select:none;touch-action:manipulation;';
+            };
+            if (HIDE_LEFT_RAIL) {
+              // tapping anywhere else (or on an item in the rail) closes the rail again
+              document.addEventListener('click', function (ev) {
+                if (!document.documentElement.classList.contains('olk-rail-open')) return;
+                var t = ev.target;
+                if (t && t.closest && t.closest('#' + railId)) return;
+                setTimeout(function () { setRail(false); }, 0);
+              }, true);
+            }
+            var drawButton = function () {
+              var root = document.body || document.documentElement;
+              if (!root) return;
+              var sw0 = (window.screen && window.screen.width) || 411;
+              var size0 = Math.round(40 * (wide && WIDE_TOGGLE ? WIDE_WIDTH / sw0 : 1));
+              if (HIDE_LEFT_RAIL) drawRailButton(root, size0);
+              if (!WIDE_TOGGLE) return;
+              var b = document.getElementById(btnId);
+              if (!b) {
+                b = document.createElement('div');
+                b.id = btnId;
+                b.addEventListener('click', function (ev) {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  wide = !wide;
+                  try { localStorage.setItem(VP_KEY, wide ? '1' : '0'); } catch (e) {}
+                  applyViewport();
+                  drawButton();
+                }, true);
+                root.appendChild(b);
+              } else if (b.parentNode !== root) {
+                root.appendChild(b);
+              }
+              // keep the button the same physical size in both modes
+              var sw = (window.screen && window.screen.width) || 411;
+              var size = Math.round(40 * (wide ? WIDE_WIDTH / sw : 1));
+              b.textContent = wide ? '⤢' : '⤡';
+              b.style.cssText = 'position:fixed;left:' + Math.round(size * 0.2) + 'px;bottom:' + Math.round(size * 0.3) + 'px;' +
+                'width:' + size + 'px;height:' + size + 'px;line-height:' + size + 'px;font-size:' + Math.round(size * 0.55) + 'px;' +
+                'text-align:center;border-radius:50%;background:rgba(0,103,184,0.85);color:#fff;z-index:2147483647;' +
+                'opacity:0.75;user-select:none;-webkit-user-select:none;touch-action:manipulation;';
+            };
+            var refresh = function () { applyViewport(); drawButton(); };
+            refresh();
+            new MutationObserver(refresh).observe(document, { childList: true, subtree: true });
+            document.addEventListener('DOMContentLoaded', refresh);
+          } catch (e) {}
 
           // Client hints: when the native WebView API could not set them (NATIVE_UACH false), fake them for page scripts.
           // Otherwise the native metadata already makes headers and navigator.userAgentData agree with the desktop user-agent.
@@ -166,7 +291,7 @@ jobs:
         import java.util.regex.Pattern;
 
         public class MainActivity extends BridgeActivity {
-            private static final String START_URL = "https://outlook.cloud.microsoft/mail/";
+            private static final String START_URL = "https://outlook.office.com/mail/";
 
             // Text size inside Outlook in percent. 100 = leave it alone (follows the phone's font size setting).
             // Try 110 - 130 if the text feels small, or 90 for more content on screen.
@@ -519,6 +644,13 @@ jobs:
                 settings.setDatabaseEnabled(true);
                 settings.setSupportMultipleWindows(true); // links that open a new window are routed by onCreateWindow
                 if (TEXT_ZOOM_PERCENT != 100) settings.setTextZoom(TEXT_ZOOM_PERCENT);
+
+                // Pinch zoom + a viewport that the page script (page-hooks.js) controls through <meta name="viewport">
+                settings.setSupportZoom(true);
+                settings.setBuiltInZoomControls(true);
+                settings.setDisplayZoomControls(false);
+                settings.setUseWideViewPort(true);
+                settings.setLoadWithOverviewMode(true);
 
                 // Use the system autofill framework (Google / Samsung / Bitwarden...) for login fields
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
